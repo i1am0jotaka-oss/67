@@ -1,0 +1,327 @@
+-- Lute em uma Cidade | Mobile | ESP + Auto Combo + Auto Esquiva + Auto Escalar (GUI com botoes)
+local genv = (getgenv and getgenv()) or _G
+if genv.LutaCidadeUnload then pcall(genv.LutaCidadeUnload) end
+
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS        = game:GetService("UserInputService")
+local Workspace  = game:GetService("Workspace")
+local VIM
+do
+    local ok, s = pcall(function() return game:GetService("VirtualInputManager") end)
+    VIM = ok and s or nil
+end
+
+local lp  = Players.LocalPlayer
+local cam = Workspace.CurrentCamera
+
+---------------------------------------------------------------- CONFIG
+-- nil / lista vazia = DESCONHECIDO (nao medido neste jogo)
+local Config = {
+    ESP    = { MaxDistance = 1500, Color = Color3.fromRGB(255, 70, 70) },
+    Combo  = { Range = 12, Interval = 0.12, Remote = nil, RemoteArgs = nil }, -- nao calibrado
+    Dodge  = {
+        AttackAnimIds = {},   -- DESCONHECIDO: ex. {"rbxassetid://123"}; use o Logger
+        Range = 18, Cooldown = 0.6,
+        Key = nil,            -- DESCONHECIDO: Enum.KeyCode da esquiva
+        Remote = nil, RemoteArgs = nil,
+    },
+    Climb  = { Reach = 3, MaxHeight = 40, Speed = 40 },                    -- nao calibrado
+    Logger = { Range = 40 },
+}
+
+local On = {
+    ESP = true, Box = true, Name = true, Health = true, Distance = true, Chams = true,
+    Tracer = false, Skeleton = false, TeamCheck = false,
+    Combo = false, Dodge = false, Climb = false, Logger = false,
+}
+
+---------------------------------------------------------------- UTIL
+local conns = {}
+local function connect(sig, fn) local c = sig:Connect(fn); conns[#conns + 1] = c; return c end
+
+local HAS_DRAWING = false
+if Drawing and Drawing.new then
+    local ok, d = pcall(Drawing.new, "Line")
+    if ok and d then HAS_DRAWING = true; pcall(function() d:Remove() end) end
+end
+
+local function getParts(plr)
+    local ch = plr.Character
+    if not ch then return end
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    local root = ch:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 then return end
+    return ch, hum, root
+end
+
+local function sameTeam(plr)
+    return On.TeamCheck and plr.Team ~= nil and plr.Team == lp.Team
+end
+
+local function nearestEnemy(range)
+    local _, _, myRoot = getParts(lp)
+    if not myRoot then return end
+    local best, bestD
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= lp and not sameTeam(p) then
+            local _, _, r = getParts(p)
+            if r then
+                local d = (r.Position - myRoot.Position).Magnitude
+                if d <= range and (not bestD or d < bestD) then best, bestD = p, d end
+            end
+        end
+    end
+    return best, bestD
+end
+
+---------------------------------------------------------------- GUI ROOT
+local gui = Instance.new("ScreenGui")
+gui.Name = "LutaCidadeUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+
+local function mount(inst)
+    local candidates = {}
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then candidates[#candidates + 1] = h end
+    end
+    local okc, cg = pcall(function() return game:GetService("CoreGui") end)
+    if okc and cg then candidates[#candidates + 1] = cg end
+    candidates[#candidates + 1] = lp:WaitForChild("PlayerGui")
+    for _, c in ipairs(candidates) do
+        local okp = pcall(function() inst.Parent = c end)
+        if okp and inst.Parent == c then return c end
+    end
+end
+
+local container = mount(gui)
+if not container then warn("[LutaCidade] nao consegui montar a GUI"); return end
+local espRoot = Instance.new("Folder")
+espRoot.Name = "LutaCidadeESP"
+espRoot.Parent = container
+
+---------------------------------------------------------------- LOG (na tela)
+local logLines, logSeen, logLabel = {}, {}, nil
+local function refreshLog()
+    if not logLabel then return end
+    if #logLines == 0 then logLabel.Text = "(vazio)"; return end
+    local from = math.max(1, #logLines - 11)
+    logLabel.Text = table.concat(logLines, "\n", from, #logLines)
+end
+local function addLog(line)
+    logLines[#logLines + 1] = line
+    if #logLines > 40 then table.remove(logLines, 1) end
+    refreshLog()
+end
+
+---------------------------------------------------------------- ESP
+local R15 = {
+    {"Head","UpperTorso"},{"UpperTorso","LowerTorso"},
+    {"UpperTorso","LeftUpperArm"},{"LeftUpperArm","LeftLowerArm"},{"LeftLowerArm","LeftHand"},
+    {"UpperTorso","RightUpperArm"},{"RightUpperArm","RightLowerArm"},{"RightLowerArm","RightHand"},
+    {"LowerTorso","LeftUpperLeg"},{"LeftUpperLeg","LeftLowerLeg"},{"LeftLowerLeg","LeftFoot"},
+    {"LowerTorso","RightUpperLeg"},{"RightUpperLeg","RightLowerLeg"},{"RightLowerLeg","RightFoot"},
+}
+local R6 = {
+    {"Head","Torso"},{"Torso","Left Arm"},{"Torso","Right Arm"},
+    {"Torso","Left Leg"},{"Torso","Right Leg"},
+}
+
+local espObjs = {}
+
+local function makeESP(plr)
+    if plr == lp or espObjs[plr] then return end
+    local o = {}
+
+    o.hl = Instance.new("Highlight")
+    o.hl.FillTransparency = 0.6
+    o.hl.OutlineTransparency = 0
+    o.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    o.hl.Enabled = false
+    o.hl.Parent = espRoot
+
+    o.boxGui = Instance.new("BillboardGui")
+    o.boxGui.AlwaysOnTop = true
+    o.boxGui.ResetOnSpawn = false
+    o.boxGui.Size = UDim2.fromScale(4, 5.5)
+    o.boxGui.StudsOffsetWorldSpace = Vector3.new(0, 0.2, 0)
+    o.boxGui.Enabled = false
+    local boxFrame = Instance.new("Frame")
+    boxFrame.Size = UDim2.fromScale(1, 1)
+    boxFrame.BackgroundTransparency = 1
+    boxFrame.BorderSizePixel = 0
+    boxFrame.Parent = o.boxGui
+    o.stroke = Instance.new("UIStroke")
+    o.stroke.Thickness = 1.5
+    o.stroke.Parent = boxFrame
+    o.boxGui.Parent = espRoot
+
+    o.infoGui = Instance.new("BillboardGui")
+    o.infoGui.AlwaysOnTop = true
+    o.infoGui.ResetOnSpawn = false
+    o.infoGui.Size = UDim2.fromOffset(150, 44)
+    o.infoGui.StudsOffsetWorldSpace = Vector3.new(0, 3.8, 0)
+    o.infoGui.Enabled = false
+    o.nameLbl = Instance.new("TextLabel")
+    o.nameLbl.Size = UDim2.new(1, 0, 0, 16)
+    o.nameLbl.BackgroundTransparency = 1
+    o.nameLbl.Font = Enum.Font.GothamBold
+    o.nameLbl.TextSize = 13
+    o.nameLbl.TextColor3 = Color3.new(1, 1, 1)
+    o.nameLbl.TextStrokeTransparency = 0.4
+    o.nameLbl.Parent = o.infoGui
+    o.hpBack = Instance.new("Frame")
+    o.hpBack.Position = UDim2.new(0.1, 0, 0, 19)
+    o.hpBack.Size = UDim2.new(0.8, 0, 0, 5)
+    o.hpBack.BackgroundColor3 = Color3.new(0, 0, 0)
+    o.hpBack.BorderSizePixel = 0
+    o.hpBack.Parent = o.infoGui
+    o.hpFill = Instance.new("Frame")
+    o.hpFill.Size = UDim2.fromScale(1, 1)
+    o.hpFill.BorderSizePixel = 0
+    o.hpFill.Parent = o.hpBack
+    o.distLbl = Instance.new("TextLabel")
+    o.distLbl.Position = UDim2.new(0, 0, 0, 26)
+    o.distLbl.Size = UDim2.new(1, 0, 0, 14)
+    o.distLbl.BackgroundTransparency = 1
+    o.distLbl.Font = Enum.Font.GothamBold
+    o.distLbl.TextSize = 12
+    o.distLbl.TextColor3 = Color3.new(1, 1, 1)
+    o.distLbl.TextStrokeTransparency = 0.4
+    o.distLbl.Parent = o.infoGui
+    o.infoGui.Parent = espRoot
+
+    if HAS_DRAWING then
+        o.tracer = Drawing.new("Line")
+        o.tracer.Thickness = 1
+        o.tracer.Visible = false
+        o.bones = {}
+        for i = 1, #R15 do
+            local l = Drawing.new("Line")
+            l.Thickness = 1
+            l.Visible = false
+            o.bones[i] = l
+        end
+    end
+    espObjs[plr] = o
+end
+
+local function hideESP(o)
+    o.hl.Enabled = false
+    o.boxGui.Enabled = false
+    o.infoGui.Enabled = false
+    if o.tracer then
+        o.tracer.Visible = false
+        for _, b in ipairs(o.bones) do b.Visible = false end
+    end
+end
+
+local function destroyESP(o)
+    pcall(function() o.hl:Destroy() end)
+    pcall(function() o.boxGui:Destroy() end)
+    pcall(function() o.infoGui:Destroy() end)
+    if o.tracer then
+        pcall(function() o.tracer:Remove() end)
+        for _, b in ipairs(o.bones) do pcall(function() b:Remove() end) end
+    end
+end
+
+local function updateESP()
+    local _, _, myRoot = getParts(lp)
+    local origin = myRoot and myRoot.Position or cam.CFrame.Position
+    local vp = cam.ViewportSize
+    for plr, o in pairs(espObjs) do
+        hideESP(o)
+        if not On.ESP or sameTeam(plr) then continue end
+        local ch, hum, root = getParts(plr)
+        if not ch then continue end
+        local dist = (root.Position - origin).Magnitude
+        if dist > Config.ESP.MaxDistance then continue end
+        local col = Config.ESP.Color
+
+        if On.Chams then
+            o.hl.Adornee = ch
+            o.hl.FillColor, o.hl.OutlineColor = col, col
+            o.hl.Enabled = true
+        end
+        if On.Box then
+            o.boxGui.Adornee = root
+            o.stroke.Color = col
+            o.boxGui.Enabled = true
+        end
+        if On.Name or On.Health or On.Distance then
+            o.infoGui.Adornee = root
+            o.nameLbl.Visible, o.hpBack.Visible, o.distLbl.Visible = On.Name, On.Health, On.Distance
+            o.nameLbl.Text = plr.DisplayName
+            local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+            o.hpFill.Size = UDim2.fromScale(frac, 1)
+            o.hpFill.BackgroundColor3 = Color3.fromRGB(math.floor(255 * (1 - frac)), math.floor(255 * frac), 0)
+            o.distLbl.Text = string.format("[%dm] HP %d", math.floor(dist), math.floor(hum.Health))
+            o.infoGui.Enabled = true
+        end
+        if HAS_DRAWING then
+            if On.Tracer then
+                local v, on = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
+                if on then
+                    o.tracer.Color = col
+                    o.tracer.From = Vector2.new(vp.X / 2, vp.Y)
+                    o.tracer.To = Vector2.new(v.X, v.Y)
+                    o.tracer.Visible = true
+                end
+            end
+            if On.Skeleton then
+                local list = ch:FindFirstChild("UpperTorso") and R15 or R6
+                for i, pr in ipairs(list) do
+                    local a, b = ch:FindFirstChild(pr[1]), ch:FindFirstChild(pr[2])
+                    if a and b then
+                        local pa, oa = cam:WorldToViewportPoint(a.Position)
+                        local pb, ob = cam:WorldToViewportPoint(b.Position)
+                        if oa and ob then
+                            local line = o.bones[i]
+                            line.Color = col
+                            line.From = Vector2.new(pa.X, pa.Y)
+                            line.To = Vector2.new(pb.X, pb.Y)
+                            line.Visible = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do makeESP(p) end
+connect(Players.PlayerAdded, makeESP)
+connect(Players.PlayerRemoving, function(p)
+    local o = espObjs[p]
+    if o then destroyESP(o); espObjs[p] = nil end
+end)
+
+---------------------------------------------------------------- AUTO COMBO
+local lastHit = 0
+local function comboStep()
+    if not On.Combo then return end
+    local now = os.clock()
+    if now - lastHit < Config.Combo.Interval then return end
+    local ch, _, myRoot = getParts(lp)
+    if not ch then return end
+    local target = nearestEnemy(Config.Combo.Range)
+    if not target then return end
+    local _, _, tRoot = getParts(target)
+    if not tRoot then return end
+
+    local p = myRoot.Position
+    local flat = Vector3.new(tRoot.Position.X, p.Y, tRoot.Position.Z)
+    if (flat - p).Magnitude > 0.1 then
+        myRoot.CFrame = CFrame.lookAt(p, flat)
+    end
+    lastHit = now
+
+    if Config.Combo.Remote then
+        Config.Combo.Remote:FireServer(unpack(Config.Combo.RemoteArgs or {}))
+        return
+    end
+    local tool = ch:FindFi
